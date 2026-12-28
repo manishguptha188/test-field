@@ -1,0 +1,69 @@
+name: run
+run-name: ${{ inputs.round }}
+on:
+  workflow_dispatch:
+    inputs:
+      round:
+        description: Name of this round
+        required: true
+      items:
+        description: Numbers, as a JSON list
+        required: true
+      minutes:
+        description: Minutes for each item
+        default: '8'
+permissions:
+  contents: read
+jobs:
+  one:
+    name: ${{ matrix.n }}
+    strategy:
+      fail-fast: false
+      matrix:
+        n: ${{ fromJSON(inputs.items) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: field
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - name: Open the box
+        env:
+          BOX_KEY: ${{ secrets.BOX_KEY }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/box" "$RUNNER_TEMP/tool" "$RUNNER_TEMP/result"
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in field/box.enc -pass env:BOX_KEY | tar -xz -C "$RUNNER_TEMP/box"
+      - name: Prepare
+        run: |
+          {
+            sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+            sudo apt-get update -q; sudo apt-get install -y -q bubblewrap redis-server; sudo systemctl disable --now redis-server
+            npm install --global --silent pnpm@12.30.1
+            (cd "$RUNNER_TEMP" && curl -fsSL --retry 3 -o bun.zip https://github.com/oven-sh/bun/releases/latest/download/bun-linux-x64.zip && unzip -q bun.zip && sudo install -m 755 bun-linux-x64/bun /usr/local/bin/bun && sudo ln -sf bun /usr/local/bin/bunx)
+            cd "$RUNNER_TEMP/tool" && npm init -y && npm install --no-audit --no-fund "$RUNNER_TEMP/box/tool.tgz"
+          } > "$RUNNER_TEMP/result/prepare.txt" 2>&1 || echo "prepared with a problem"
+      - name: Run
+        env:
+          N: ${{ matrix.n }}
+          MINUTES: ${{ inputs.minutes }}
+          GITHUB_STEP_SUMMARY: /dev/null
+        run: |
+          export APP="$(node -p 'JSON.parse(require("fs").readFileSync(process.env.RUNNER_TEMP + "/box/order.json", "utf8"))[Number(process.env.N)]')"
+          timeout -k 20 28m bash "$RUNNER_TEMP/box/play.sh" > "$RUNNER_TEMP/result/said.txt" 2>&1 || true
+      - name: Close the results
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/up"
+          tar -C "$RUNNER_TEMP" -cz result | openssl cms -encrypt -binary -aes-256-cbc -outform DER -out "$RUNNER_TEMP/up/r.enc" "$RUNNER_TEMP/box/seal.pem"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: r-${{ matrix.n }}
+          path: ${{ runner.temp }}/up/r.enc
+          if-no-files-found: warn
+          retention-days: 3
